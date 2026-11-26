@@ -1,206 +1,337 @@
-# Airflow y DAGs con bind mount
+# Airflow, PostgreSQL y un ETL con Docker Compose
 
-En esta práctica arrancamos Airflow en un contenedor, montamos una carpeta de nuestro equipo con un DAG y comprobamos cómo se reflejan los cambios sin reconstruir la imagen ni recrear el contenedor.
-
-## 1. Qué vamos a montar
+En esta práctica desplegamos **tres servicios** en un mismo Compose. Airflow ejecutará un DAG que pide al servicio ETL que transforme unos datos y los guarde en PostgreSQL.
 
 ```text
-Tu equipo                              Contenedor
-carpeta dags/  ───── bind mount ─────> /opt/airflow/dags/
-  ejemplo_bindmount.py                   ejemplo_bindmount.py
+Tu navegador ──> Airflow ── petición HTTP ──> ETL ── SQL ──> PostgreSQL
+                      │                                       ▲
+                      └────── metadatos de Airflow ───────────┘
 ```
 
-Un **bind mount** hace visible una carpeta del host dentro del contenedor. No es una copia independiente: el archivo que editas en tu equipo se ve desde la ruta montada en el contenedor.
+PostgreSQL tendrá dos bases independientes: `airflow` para los metadatos de Airflow y `datos` para los resultados del ETL. El servicio ETL tendrá su propia imagen, construida a partir de un Dockerfile.
 
-Usaremos Airflow en modo `standalone`, que inicia los componentes necesarios y utiliza SQLite. Es adecuado para experimentar, **no para producción**. Los metadatos de Airflow, su historial y sus logs quedarán dentro del contenedor; solo la carpeta de DAGs estará montada en el host.
+> Es un ejemplo local de aprendizaje: utiliza contraseñas sencillas, el servidor de desarrollo de Flask y Airflow en modo `standalone`. No lo uses como despliegue de producción.
 
-## 2. Preparar la carpeta
+## 1. Preparar las carpetas
 
-Necesitas Docker en marcha y espacio para descargar la imagen de Airflow. En una terminal, crea una carpeta para la práctica:
+Necesitas Docker Desktop en marcha y el comando `docker compose`. Crea una carpeta nueva para no mezclar esta práctica con las anteriores:
 
 ```bash
-mkdir -p ~/practica-airflow-bindmount/dags
-cd ~/practica-airflow-bindmount
+mkdir -p ~/practica-airflow-etl/{dags,etl,postgres-init}
+cd ~/practica-airflow-etl
 ```
 
-La estructura inicial será:
+Al terminar de crear los archivos de los siguientes pasos, la estructura será:
 
 ```text
-practica-airflow-bindmount/
-└── dags/
+practica-airflow-etl/
+├── docker-compose.yaml
+├── dags/
+│   └── dag_etl.py
+├── etl/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── app.py
+└── postgres-init/
+    └── 01-crear-base-datos.sql
 ```
 
-Los comandos siguientes suponen que la terminal sigue situada en `~/practica-airflow-bindmount`. Si usas otra ubicación, entra en ella antes de arrancar el contenedor.
+## 2. Crear la segunda base de datos
 
-## 3. Crear un DAG
+En `postgres-init/01-crear-base-datos.sql`, escribe:
 
-Dentro de la carpeta `dags`, crea el archivo `ejemplo_bindmount.py` con este contenido:
+```sql
+CREATE DATABASE datos;
+```
+
+La imagen de PostgreSQL creará la base `airflow` mediante una variable de entorno. Este archivo creará además `datos` durante la **primera inicialización de un volumen vacío**. Si reutilizas un volumen ya inicializado, los scripts de esta carpeta no se ejecutan de nuevo.
+
+## 3. Crear el servicio ETL
+
+### Dependencias
+
+En `etl/requirements.txt`:
+
+```text
+Flask==3.1.1
+psycopg[binary]==3.2.9
+```
+
+Flask expondrá una pequeña API interna y `psycopg` permitirá que Python se conecte a PostgreSQL.
+
+### Código Python
+
+En `etl/app.py`:
+
+```python
+import os
+
+import psycopg
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+
+def extraer():
+    return [
+        {"producto": " teclado ", "precio": 20.0},
+        {"producto": " raton ", "precio": 10.0},
+        {"producto": " pantalla ", "precio": 100.0},
+    ]
+
+
+def transformar(productos):
+    return [
+        (producto["producto"].strip().upper(), round(producto["precio"] * 1.21, 2))
+        for producto in productos
+    ]
+
+
+def cargar(productos):
+    with psycopg.connect(
+        host=os.environ["DB_HOST"],
+        dbname=os.environ["DB_NAME"],
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+    ) as conexion:
+        with conexion.cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS productos (
+                    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    nombre TEXT NOT NULL,
+                    precio_con_iva NUMERIC(10, 2) NOT NULL
+                )
+                """
+            )
+            cursor.executemany(
+                "INSERT INTO productos (nombre, precio_con_iva) VALUES (%s, %s)",
+                productos,
+            )
+
+
+@app.get("/salud")
+def salud():
+    return {"estado": "ok"}
+
+
+@app.post("/ejecutar")
+def ejecutar():
+    productos = transformar(extraer())
+    cargar(productos)
+    return jsonify({"filas_insertadas": len(productos)})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
+```
+
+Las tres fases son:
+
+1. **Extraer**: obtenemos datos de ejemplo definidos en el código.
+2. **Transformar**: quitamos espacios, ponemos el nombre en mayúsculas y añadimos un 21 % de IVA.
+3. **Cargar**: creamos la tabla si no existe e insertamos los resultados en PostgreSQL.
+
+La ruta `POST /ejecutar` activa el proceso. Cada llamada inserta tres filas nuevas: para esta práctica **no hemos implementado deduplicación**. `GET /salud` permite comprobar que la API está escuchando; no verifica la conexión a la base.
+
+### Dockerfile
+
+En `etl/Dockerfile`:
+
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app.py .
+
+CMD ["python", "app.py"]
+```
+
+El Dockerfile describe cómo construir la imagen: parte de Python, instala las dependencias, copia el código y define qué ejecutar al arrancar. La **función de transformación está en `app.py`**; el Dockerfile la empaqueta junto con su entorno.
+
+## 4. Crear el DAG
+
+En `dags/dag_etl.py`:
 
 ```python
 from datetime import datetime
+from urllib.request import Request, urlopen
 
 from airflow.sdk import dag, task
 
 
 @dag(
-    dag_id="ejemplo_bindmount",
+    dag_id="ejecutar_etl",
     start_date=datetime(2024, 1, 1),
     schedule=None,
     catchup=False,
 )
-def ejemplo_bindmount():
+def ejecutar_etl():
     @task
-    def saludar():
-        print("Hola desde la primera version del DAG")
+    def lanzar_transformacion():
+        peticion = Request("http://etl:5000/ejecutar", data=b"", method="POST")
+        with urlopen(peticion, timeout=30) as respuesta:
+            print(respuesta.read().decode("utf-8"))
 
-    saludar()
+    lanzar_transformacion()
 
 
-ejemplo_bindmount()
+ejecutar_etl()
 ```
 
-- `@dag` define el DAG y `@task` define una tarea Python.
-- `schedule=None` indica que no se ejecutará de forma periódica: lo lanzaremos manualmente.
-- `catchup=False` evita crear ejecuciones históricas si más adelante añadimos una programación.
-- La última línea instancia el DAG para que Airflow pueda descubrirlo.
+El DAG no ejecuta directamente el archivo Python del otro contenedor: envía una petición HTTP a `etl:5000`. Compose proporciona el nombre `etl` en la red compartida para que Airflow encuentre ese servicio. Lo lanzaremos manualmente porque `schedule=None`.
 
-## 4. Arrancar el contenedor
+## 5. Crear Docker Compose
 
-Desde la carpeta `~/practica-airflow-bindmount`, ejecuta:
+En `docker-compose.yaml`, en la raíz de la práctica:
 
-```bash
-docker run -d \
-  --name airflow-bindmount \
-  -p 127.0.0.1:8081:8080 \
-  -v "$(pwd)/dags:/opt/airflow/dags:ro" \
-  -e AIRFLOW__CORE__LOAD_EXAMPLES=False \
-  apache/airflow:3.3.1-python3.14 standalone
+```yaml
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: alumno
+      POSTGRES_PASSWORD: alumno
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U alumno -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  etl:
+    build: ./etl
+    environment:
+      DB_HOST: postgres
+      DB_NAME: datos
+      DB_USER: alumno
+      DB_PASSWORD: alumno
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/salud', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  airflow:
+    image: apache/airflow:3.3.1-python3.14
+    command: standalone
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://alumno:alumno@postgres:5432/airflow
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      etl:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
 ```
 
-### Puertos y bind mount: dos conexiones distintas
+### Qué está pasando
 
-En el comando anterior usamos dos mecanismos independientes:
-
-- **`-v` conecta carpetas**: Airflow puede leer en `/opt/airflow/dags` los archivos que tienes en la carpeta `dags` de tu equipo.
-- **`-p` conecta puertos**: tu navegador puede acceder a la interfaz de Airflow que se ejecuta en el contenedor.
-
-Con `-p 127.0.0.1:8081:8080`, el recorrido es:
-
-```text
-Tu navegador                       Contenedor
-localhost:8081  ───── Docker ─────> Airflow:8080
-```
-
-Al abrir `http://localhost:8081`, Docker dirige la conexión desde el puerto **8081 de tu equipo** al puerto **8080 del contenedor**, donde escucha Airflow. La dirección `127.0.0.1` limita la publicación al propio equipo.
-
-```text
-127.0.0.1 : 8081 : 8080
-    │        │      └── puerto dentro del contenedor
-    │        └───────── puerto de tu equipo
-    └────────────────── solo accesible desde tu equipo
-```
-
-Elegimos `8081` para dejar libre el `8080` del equipo si otra aplicación lo necesita. Puedes elegir otro puerto libre, por ejemplo `8082:8080`, y abrir `http://localhost:8082`.
-
-En resumen: el bind mount permite acceder a los **archivos** del DAG y el puerto permite acceder por **red** a la interfaz. Ninguno sustituye al otro.
-
-La primera vez, Docker descargará la imagen. Si ya existe un contenedor llamado `airflow-bindmount`, elige otro nombre o elimina únicamente ese contenedor después de comprobar que ya no lo necesitas.
-
-| Parte | Función |
+| Elemento | Función |
 |---|---|
-| `-d` | Deja el contenedor en segundo plano. |
-| `--name airflow-bindmount` | Le asigna un nombre para identificarlo. |
-| `-p 127.0.0.1:8081:8080` | Publica el puerto 8080 del contenedor en el puerto 8081 de tu equipo, solo en localhost. |
-| `-v origen:destino:ro` | Monta la carpeta local `dags` en `/opt/airflow/dags` dentro del contenedor. |
-| `:ro` | Permite leer los DAGs desde el contenedor, pero no modificarlos desde él. Editamos los archivos en el host. |
-| `AIRFLOW__CORE__LOAD_EXAMPLES=False` | Evita cargar los DAGs de ejemplo incluidos con Airflow. |
-| `standalone` | Arranca Airflow en modo todo en uno para desarrollo. |
+| `postgres` | Guarda las bases `airflow` y `datos`. |
+| `postgres_data` | Volumen con nombre donde persisten los archivos de PostgreSQL. |
+| `./postgres-init` | Bind mount de los scripts que se ejecutan al inicializar una base vacía. |
+| `etl` y `build: ./etl` | Compose construye la imagen usando el Dockerfile de esa carpeta. |
+| `airflow` | Arranca Airflow y conecta sus metadatos a la base `airflow`. |
+| `./dags:/opt/airflow/dags:ro` | Airflow lee los DAGs de tu carpeta local sin poder modificarlos. |
+| `127.0.0.1:8082:8080` | Publica la interfaz de Airflow solo en tu equipo, en el puerto 8082. |
+| `depends_on` y `healthcheck` | Esperan a que PostgreSQL y la API ETL respondan durante el arranque. |
 
-`$(pwd)` se sustituye por la ruta absoluta de la carpeta actual. Con `-v`, Docker puede crear una carpeta de origen inexistente; comprueba que estás en la carpeta de la práctica para no montar una carpeta vacía por error. Si el puerto 8081 está ocupado, cambia el primer puerto por otro libre, por ejemplo `8082:8080`.
+Compose crea una red para el proyecto. Por eso `postgres` y `etl` funcionan como nombres de host **entre servicios**, sin publicar sus puertos en el Mac. La comprobación de salud ordena el arranque, pero no garantiza que los servicios sigan disponibles para siempre.
 
-## 5. Comprobar el arranque y abrir Airflow
+## 6. Validar y arrancar
 
-```bash
-docker ps
-docker logs airflow-bindmount
-```
-
-El contenedor debe aparecer en ejecución. La primera inicialización puede tardar varios minutos; espera a ver `Airflow is ready` en los logs. Después abre [http://localhost:8081](http://localhost:8081).
-
-En los logs de inicio busca la contraseña generada para el usuario `admin`. Si no la encuentras, consulta el archivo generado dentro del contenedor:
+Desde la raíz `~/practica-airflow-etl`:
 
 ```bash
-docker exec airflow-bindmount cat /opt/airflow/simple_auth_manager_passwords.json.generated
+docker compose config -q
 ```
 
-Es una credencial local de prueba: no la compartas ni uses este modo como despliegue de producción. En la interfaz, busca el DAG `ejemplo_bindmount`. Puede tardar un poco en aparecer mientras Airflow descubre y procesa el archivo.
-
-## 6. Verificar el bind mount
-
-Primero, confirma el contenido visto desde el contenedor:
+Si no aparece ningún mensaje, Compose acepta la configuración. Después:
 
 ```bash
-docker exec airflow-bindmount cat /opt/airflow/dags/ejemplo_bindmount.py
+docker compose up -d --build
+docker compose ps
 ```
 
-Debe aparecer el código que escribiste en tu equipo. También puedes comprobar la configuración del montaje:
+`--build` construye la imagen del ETL; `-d` deja los servicios en segundo plano. La primera descarga y el arranque de Airflow pueden tardar varios minutos. Consulta los logs:
 
 ```bash
-docker inspect airflow-bindmount --format '{{range .Mounts}}{{.Type}}: {{.Source}} -> {{.Destination}}{{println}}{{end}}'
+docker compose logs airflow
 ```
 
-Debes ver un montaje de tipo `bind`, desde tu carpeta local `dags` hacia `/opt/airflow/dags`.
-
-## 7. Modificar el DAG y comprobar la sincronización
-
-En tu editor, modifica el archivo **del host** `dags/ejemplo_bindmount.py`: cambia la línea de `print` por esta y guarda:
-
-```python
-        print("Hola desde la version actualizada del DAG")
-```
-
-Sin reiniciar nada, vuelve a ejecutar:
+Cuando Airflow esté listo, abre [http://localhost:8082](http://localhost:8082). El usuario es `admin` y la contraseña se genera automáticamente; busca el mensaje correspondiente en los logs o consulta el archivo dentro del contenedor:
 
 ```bash
-docker exec airflow-bindmount cat /opt/airflow/dags/ejemplo_bindmount.py
+docker compose exec airflow cat /opt/airflow/simple_auth_manager_passwords.json.generated
 ```
 
-Deberías ver el mensaje actualizado. Esto demuestra que el **archivo** visible dentro del contenedor refleja el cambio del host. El bind mount no ejecuta ni actualiza por sí mismo el DAG: el procesador de DAGs de Airflow debe detectar y procesar el cambio, lo que puede tardar un tiempo.
+No compartas la contraseña. Si el puerto 8082 está ocupado, cambia el puerto de la izquierda en Compose y accede al nuevo puerto.
 
-Para comprobar también el comportamiento en Airflow:
+## 7. Ejecutar y comprobar el ETL
 
-1. En la interfaz, abre `ejemplo_bindmount` y espera a que se procese la versión nueva.
-2. Lanza una **nueva ejecución manual** del DAG; las ejecuciones anteriores conservan sus logs.
-3. Abre la tarea `saludar` de esa ejecución y consulta sus logs. Debe aparecer `Hola desde la version actualizada del DAG`.
-
-Si todavía aparece el mensaje anterior, espera a que Airflow vuelva a procesar el archivo y lanza otra ejecución nueva. No es necesario reconstruir la imagen ni recrear el contenedor.
-
-## 8. Problemas habituales
-
-- **El puerto está ocupado:** cambia `127.0.0.1:8081:8080` por otro puerto local libre y usa ese puerto en el navegador.
-- **El contenedor no arranca:** consulta `docker logs airflow-bindmount` y comprueba que Docker está en marcha. Si el DAG no se ve, revisa la carpeta actual y el origen del montaje.
-- **El DAG no aparece:** comprueba que el archivo se ve con `docker exec`, que no tiene errores de Python y que Airflow ha terminado de arrancar. Revisa los errores de importación en la interfaz y los logs del contenedor.
-- **El archivo cambia, pero la tarea muestra el mensaje anterior:** espera al siguiente procesamiento y crea una nueva ejecución; los logs de ejecuciones antiguas no cambian.
-- **La carpeta o el archivo no se pueden leer:** comprueba permisos y, en Docker Desktop, que la carpeta del host esté compartida con Docker.
-
-## 9. Detener y limpiar
-
-Para detener el contenedor:
+1. En la interfaz de Airflow, espera a que aparezca el DAG `ejecutar_etl` y ábrelo.
+2. Lanza una ejecución manual y espera a que la tarea `lanzar_transformacion` termine correctamente.
+3. Abre sus logs: deberías ver una respuesta JSON con `filas_insertadas: 3`.
+4. Comprueba los datos desde la terminal:
 
 ```bash
-docker stop airflow-bindmount
+docker compose exec postgres psql -U alumno -d datos \
+  -c "SELECT id, nombre, precio_con_iva FROM productos ORDER BY id;"
 ```
 
-Para volver a arrancar **ese mismo contenedor**, conservando sus metadatos mientras exista:
+Después de la primera ejecución deberían aparecer `TECLADO`, `RATON` y `PANTALLA`, con precios `24.20`, `12.10` y `121.00`. Cada ejecución adicional añade otras tres filas.
+
+## 8. Modificar el código
+
+- **DAG**: al guardar un cambio en `dags/dag_etl.py`, el bind mount lo hace visible al contenedor. Espera a que Airflow lo procese y lanza una ejecución nueva.
+- **ETL**: `app.py` se copia a la imagen durante la construcción. Si modificas ese archivo o las dependencias, reconstruye y recrea el servicio:
 
 ```bash
-docker start airflow-bindmount
+docker compose up -d --build etl
 ```
 
-Cuando termines, puedes eliminar el contenedor:
+Después vuelve a lanzar el DAG. Editar el archivo del host no cambia automáticamente el código ya copiado en la imagen del ETL.
+
+## 9. Diagnóstico y limpieza
+
+Si algo falla, revisa `docker compose ps` y los logs del servicio correspondiente:
 
 ```bash
-docker rm -f airflow-bindmount
+docker compose logs postgres
+docker compose logs etl
+docker compose logs airflow
 ```
 
-El archivo de `dags` permanece en tu equipo porque es un bind mount. En cambio, al eliminar el contenedor se pierden sus metadatos, historial, logs y credenciales generadas, ya que no los hemos montado de forma persistente. El comando anterior no elimina tu carpeta local de DAGs.
+Si el DAG falla, consulta también los logs de su tarea en Airflow. Si aparece `database "datos" does not exist`, comprueba si PostgreSQL usó un volumen inicializado anteriormente: los scripts de `postgres-init` solo se ejecutan al crear una instancia nueva. **No borres un volumen con datos que necesites**; crea la base manualmente o usa un proyecto y volumen nuevos para la práctica.
+
+Para detener y eliminar los contenedores y la red, conservando el volumen de PostgreSQL:
+
+```bash
+docker compose down
+```
+
+Los datos de las dos bases permanecen en `postgres_data`. Los archivos DAG y el código ETL permanecen en tu equipo. Los logs y archivos internos de Airflow que no se hayan montado no sobreviven a la eliminación del contenedor. Para levantar de nuevo el proyecto, ejecuta `docker compose up -d`.
+
+`docker compose down -v` también elimina el volumen declarado por este proyecto y **borra las dos bases de datos**. Úsalo solo cuando hayas decidido descartar todos esos datos. Un volumen no sustituye a una copia de seguridad.
