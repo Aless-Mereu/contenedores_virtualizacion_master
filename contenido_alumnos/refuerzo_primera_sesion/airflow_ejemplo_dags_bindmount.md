@@ -77,6 +77,33 @@ docker run -d \
   apache/airflow:3.3.1-python3.14 standalone
 ```
 
+### Puertos y bind mount: dos conexiones distintas
+
+En el comando anterior usamos dos mecanismos independientes:
+
+- **`-v` conecta carpetas**: Airflow puede leer en `/opt/airflow/dags` los archivos que tienes en la carpeta `dags` de tu equipo.
+- **`-p` conecta puertos**: tu navegador puede acceder a la interfaz de Airflow que se ejecuta en el contenedor.
+
+Con `-p 127.0.0.1:8081:8080`, el recorrido es:
+
+```text
+Tu navegador                       Contenedor
+localhost:8081  ───── Docker ─────> Airflow:8080
+```
+
+Al abrir `http://localhost:8081`, Docker dirige la conexión desde el puerto **8081 de tu equipo** al puerto **8080 del contenedor**, donde escucha Airflow. La dirección `127.0.0.1` limita la publicación al propio equipo.
+
+```text
+127.0.0.1 : 8081 : 8080
+    │        │      └── puerto dentro del contenedor
+    │        └───────── puerto de tu equipo
+    └────────────────── solo accesible desde tu equipo
+```
+
+Elegimos `8081` para dejar libre el `8080` del equipo si otra aplicación lo necesita. Puedes elegir otro puerto libre, por ejemplo `8082:8080`, y abrir `http://localhost:8082`.
+
+En resumen: el bind mount permite acceder a los **archivos** del DAG y el puerto permite acceder por **red** a la interfaz. Ninguno sustituye al otro.
+
 La primera vez, Docker descargará la imagen. Si ya existe un contenedor llamado `airflow-bindmount`, elige otro nombre o elimina únicamente ese contenedor después de comprobar que ya no lo necesitas.
 
 | Parte | Función |
